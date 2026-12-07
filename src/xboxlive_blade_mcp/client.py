@@ -17,6 +17,8 @@ from xbox.webapi.api.client import XboxLiveClient
 from xbox.webapi.api.provider.catalog.models import AlternateIdType
 from xbox.webapi.api.provider.smartglass.models import VolumeDirection
 from xbox.webapi.authentication.manager import AuthenticationManager
+from xbox.webapi.common.exceptions import AuthenticationException as XboxAuthenticationException
+from xbox.webapi.common.exceptions import NotFoundException as XboxNotFoundException
 from xbox.webapi.common.signed_session import SignedSession
 
 from xboxlive_blade_mcp.models import (
@@ -73,56 +75,59 @@ class RateLimitError(XboxError):
 # Error classification
 # ---------------------------------------------------------------------------
 
-_ERROR_PATTERNS: list[tuple[str, type[XboxError]]] = [
-    ("unauthorized", AuthError),
-    ("401", AuthError),
-    ("invalid_grant", AuthError),
-    ("expired", AuthError),
-    ("not found", NotFoundError),
-    ("404", NotFoundError),
-    ("429", RateLimitError),
-    ("rate limit", RateLimitError),
-    ("throttle", RateLimitError),
-]
-
-
-def _classify_error(message: str) -> XboxError:
-    """Map error message to a typed exception."""
-    lower = message.lower()
-    for pattern, exc_cls in _ERROR_PATTERNS:
-        if pattern in lower:
-            return exc_cls(scrub_credentials(message))
-    return XboxError(scrub_credentials(message))
-
-
 # Hosts in the MSA -> XAU -> XSTS token chain. An HTTP error from any of them
 # means sign-in failed, whatever the status code: Microsoft answers a dead
-# refresh token with "400 Bad Request", which the message patterns above miss.
+# refresh token with "400 Bad Request". xbox-webapi refreshes this chain at the
+# start of every API request, before the request itself is sent, so an error
+# from these hosts also means the API call never went out.
 _AUTH_HOSTS = frozenset({"login.live.com", "user.auth.xboxlive.com", "xsts.auth.xboxlive.com"})
 
 
-def _is_auth_http_error(exc: BaseException) -> bool:
-    if not isinstance(exc, httpx.HTTPStatusError):
-        return False
-    return exc.response.status_code == 401 or exc.request.url.host in _AUTH_HOSTS
+def _is_token_chain_error(exc: BaseException) -> bool:
+    """True when ``exc`` came from refreshing tokens, i.e. before any API request was sent."""
+    if isinstance(exc, XboxAuthenticationException):
+        # xbox-webapi raises this for a 401 from the XSTS endpoint.
+        return True
+    return isinstance(exc, httpx.HTTPStatusError) and exc.request.url.host in _AUTH_HOSTS
 
 
 def _classify(exc: Exception) -> XboxError:
-    """Map an exception to a typed XboxError (auth-chain HTTP errors are AuthError)."""
-    if _is_auth_http_error(exc):
-        return AuthError(scrub_credentials(str(exc)))
-    return _classify_error(str(exc))
+    """Map an exception to a typed XboxError by its type and HTTP status code.
+
+    Never by searching the message text: an HTTP error's message includes the
+    URL, so a 404 for a XUID that happens to contain "401" must not read as an
+    auth failure.
+    """
+    msg = scrub_credentials(str(exc))
+    if _is_token_chain_error(exc):
+        return AuthError(msg)
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status == 401:
+            return AuthError(msg)
+        if status == 404:
+            return NotFoundError(msg)
+        if status == 429:
+            return RateLimitError(msg)
+        return XboxError(msg)
+    if isinstance(exc, XboxNotFoundException):
+        return NotFoundError(msg)
+    return XboxError(msg)
 
 
 def _retry_on_auth[R](fn: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R]]:
-    """Retry a client call once, on a freshly loaded tokens.json, after an AuthError.
+    """Retry a read-only client call once, on a freshly loaded tokens.json, after an AuthError.
 
     The live client is cached for the process. If its in-memory refresh fails
     (for example because the keep-alive rotated the refresh token on disk and
     Microsoft retired the one in memory), the cached client would fail every
-    call until a restart. Instead, drop it, close its HTTP session, rebuild from
-    the token on disk and try once more. A failure from a client that was just
-    built from disk is final: retrying it would only repeat the same refresh.
+    call until a restart. Instead, drop it, rebuild from the token on disk and
+    try once more. A failure from a client that was just built from disk is
+    final: retrying it would only repeat the same refresh.
+
+    Only for calls that are safe to repeat. Calls that change something (send a
+    message, command a console, add or remove a friend) use ``_write_client``
+    instead, which retries the sign-in but never the action.
     """
 
     @functools.wraps(fn)
@@ -162,6 +167,12 @@ class XboxClient:
     and handles errors with credential scrubbing.
     """
 
+    # How long a dropped client's HTTP session stays open. Other calls that
+    # picked up the old client before it was dropped may still be using it;
+    # closing it under them would fail them with "client has been closed".
+    # Requests time out well inside this.
+    retired_session_grace_s: float = 120.0
+
     def __init__(self) -> None:
         self._auth_mgr: AuthenticationManager | None = None
         self._xbl: XboxLiveClient | None = None
@@ -169,6 +180,8 @@ class XboxClient:
         # One sign-in at a time: two concurrent first calls must not each build
         # a manager (and each spend the refresh token).
         self._auth_lock = asyncio.Lock()
+        # Sessions of dropped clients, waiting out the grace period before closing.
+        self._retired: dict[SignedSession, asyncio.Task[None]] = {}
 
     async def _ensure_auth(self) -> XboxLiveClient:
         """Ensure we have valid auth and return the XboxLiveClient."""
@@ -207,7 +220,7 @@ class XboxClient:
         return self._xbl
 
     async def _drop_client(self, xbl: XboxLiveClient | None = None) -> None:
-        """Forget the cached client and close its HTTP session.
+        """Forget the cached client; its HTTP session closes after a grace period.
 
         With ``xbl``, only drop it if it is still the cached one, so a client
         another call has already rebuilt isn't thrown away.
@@ -220,7 +233,52 @@ class XboxClient:
             self._auth_mgr = None
             self._session = None
         if session is not None:
-            await _close_quietly(session)
+            self._retire_session(session)
+
+    def _retire_session(self, session: SignedSession) -> None:
+        """Close ``session`` once calls already in flight on it have had time to finish."""
+
+        async def close_later() -> None:
+            try:
+                await asyncio.sleep(self.retired_session_grace_s)
+                await _close_quietly(session)
+            finally:
+                self._retired.pop(session, None)
+
+        self._retired[session] = asyncio.get_running_loop().create_task(close_later())
+
+    async def _write_client(self) -> XboxLiveClient:
+        """The client for a call that changes something, with its tokens already valid.
+
+        xbox-webapi refreshes tokens at the start of each request, so a dead
+        cached token would otherwise surface partway through a write. Refresh
+        here instead, before anything is sent, and do the drop-reload-retry
+        there; the write itself is then never repeated (a message must not go
+        out twice).
+        """
+        cached = self._xbl
+        try:
+            xbl = await self._ensure_auth()
+            try:
+                await xbl._auth_mgr.refresh_tokens()
+            except Exception as e:
+                raise _classify(e) from e
+            return xbl
+        except AuthError:
+            if cached is None:
+                raise
+        logger.warning(
+            "Xbox Live auth failed on the cached session; reloading tokens.json before the write"
+        )
+        await self._drop_client(cached)
+        return await self._ensure_auth()
+
+    async def _write_failed(self, xbl: XboxLiveClient, e: Exception) -> XboxError:
+        """Classify a failed write; after an auth failure, drop the client so the next call reloads."""
+        err = e if isinstance(e, XboxError) else _classify(e)
+        if isinstance(err, AuthError):
+            await self._drop_client(xbl)
+        return err
 
     async def reset_auth(self) -> None:
         """Forget the in-memory session so the next call reloads tokens.json."""
@@ -559,19 +617,29 @@ class XboxClient:
         except Exception as e:
             raise _classify(e) from e
 
-    @_retry_on_auth
     async def send_message(self, xuids: list[str], message_text: str) -> dict[str, Any]:
-        """Send a message to one or more users."""
-        xbl = await self._ensure_auth()
+        """Send a message to one or more users.
+
+        Not retried once sending has started: recipients are sent to in turn,
+        so a retry would send the message again to everyone before the failure.
+        """
+        xbl = await self._write_client()
+        sent = 0
         try:
             # 2.x send_message targets a single xuid; fan out to each recipient.
             for x in xuids:
                 await xbl.message.send_message(x, message_text)
+                sent += 1
             return {"status": "sent", "recipients": len(xuids)}
-        except XboxError:
-            raise
         except Exception as e:
-            raise _classify(e) from e
+            err = await self._write_failed(xbl, e)
+            if sent:
+                err = type(err)(
+                    f"{err} (sent to {sent} of {len(xuids)} recipients before the failure: "
+                    f"{', '.join(xuids[:sent])}; not retried, so they don't get it twice)",
+                    err.details,
+                )
+            raise err from e
 
     # -----------------------------------------------------------------------
     # Media (clips / screenshots)
@@ -683,12 +751,11 @@ class XboxClient:
         except Exception as e:
             raise _classify(e) from e
 
-    @_retry_on_auth
     async def console_command(
         self, console_id: str, command: str
     ) -> dict[str, Any]:
-        """Send a SmartGlass command to a console."""
-        xbl = await self._ensure_auth()
+        """Send a SmartGlass command to a console (not retried once sent)."""
+        xbl = await self._write_client()
         try:
             sg = xbl.smartglass
             # xbox-webapi 2.x exposes discrete SmartGlass methods rather than a
@@ -713,10 +780,8 @@ class XboxClient:
 
             await cmd_map[command]()
             return {"console_id": console_id, "command": command, "status": "sent"}
-        except XboxError:
-            raise
         except Exception as e:
-            raise _classify(e) from e
+            raise await self._write_failed(xbl, e) from e
 
     # -----------------------------------------------------------------------
     # Store / Catalog
@@ -787,35 +852,29 @@ class XboxClient:
     # Friend management (gated)
     # -----------------------------------------------------------------------
 
-    @_retry_on_auth
     async def add_friend(self, xuid: str) -> dict[str, Any]:
-        """Add a friend by XUID."""
-        xbl = await self._ensure_auth()
+        """Add a friend by XUID (a write: the sign-in is retried, the request is not)."""
+        xbl = await self._write_client()
         try:
             session = xbl.session
             url = f"https://social.xboxlive.com/users/me/people/xuid({xuid})"
             resp = await session.put(url, data="")
             resp.raise_for_status()
             return {"xuid": xuid, "status": "added"}
-        except XboxError:
-            raise
         except Exception as e:
-            raise _classify(e) from e
+            raise await self._write_failed(xbl, e) from e
 
-    @_retry_on_auth
     async def remove_friend(self, xuid: str) -> dict[str, Any]:
-        """Remove a friend by XUID."""
-        xbl = await self._ensure_auth()
+        """Remove a friend by XUID (a write: the sign-in is retried, the request is not)."""
+        xbl = await self._write_client()
         try:
             session = xbl.session
             url = f"https://social.xboxlive.com/users/me/people/xuid({xuid})"
             resp = await session.delete(url)
             resp.raise_for_status()
             return {"xuid": xuid, "status": "removed"}
-        except XboxError:
-            raise
         except Exception as e:
-            raise _classify(e) from e
+            raise await self._write_failed(xbl, e) from e
 
     # -----------------------------------------------------------------------
     # Lists (purchased games)
@@ -849,6 +908,10 @@ class XboxClient:
     # -----------------------------------------------------------------------
 
     async def close(self) -> None:
-        """Close the underlying HTTP session."""
+        """Close the HTTP session, and any dropped ones still in their grace period."""
+        for session, task in list(self._retired.items()):
+            task.cancel()
+            await _close_quietly(session)
+        self._retired.clear()
         if self._session and not self._session.is_closed:
             await self._session.aclose()
