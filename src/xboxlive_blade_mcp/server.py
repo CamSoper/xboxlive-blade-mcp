@@ -137,7 +137,7 @@ async def xbox_auth_status() -> str:
         if flow.detail:
             parts.append(flow.detail)
         if flow.status == "done":
-            _get_client().reset_auth()
+            await _get_client().reset_auth()
     age = token_age()
     parts.append("token: none" if age is None else f"token_age_hours={age.total_seconds() / 3600:.1f}")
     return " | ".join(parts)
