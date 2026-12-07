@@ -6,28 +6,40 @@ credential scrubbing, and typed exceptions.
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx
 from xbox.webapi.api.client import XboxLiveClient
 from xbox.webapi.api.provider.catalog.models import AlternateIdType
 from xbox.webapi.api.provider.smartglass.models import VolumeDirection
 from xbox.webapi.authentication.manager import AuthenticationManager
 from xbox.webapi.common.signed_session import SignedSession
 
+from xboxlive_blade_mcp.models import (
+    get_client_id,
+    get_client_secret,
+    scrub_credentials,
+)
 from xboxlive_blade_mcp.token_store import (
     PersistingAuthManager,
     load_tokens,
     save_tokens,
 )
-from xboxlive_blade_mcp.models import (
-    get_client_id,
-    get_client_secret,
-    get_token_path,
-    scrub_credentials,
-)
 
 logger = logging.getLogger(__name__)
+
+
+async def _close_quietly(session: SignedSession) -> None:
+    try:
+        if not session.is_closed:
+            await session.aclose()
+    except Exception as e:  # noqa: BLE001 -- closing is best effort
+        logger.debug("closing Xbox HTTP session: %s", e)
+
 
 REDIRECT_URI = "http://localhost:8400/auth/callback"
 
@@ -83,6 +95,53 @@ def _classify_error(message: str) -> XboxError:
     return XboxError(scrub_credentials(message))
 
 
+# Hosts in the MSA -> XAU -> XSTS token chain. An HTTP error from any of them
+# means sign-in failed, whatever the status code: Microsoft answers a dead
+# refresh token with "400 Bad Request", which the message patterns above miss.
+_AUTH_HOSTS = frozenset({"login.live.com", "user.auth.xboxlive.com", "xsts.auth.xboxlive.com"})
+
+
+def _is_auth_http_error(exc: BaseException) -> bool:
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    return exc.response.status_code == 401 or exc.request.url.host in _AUTH_HOSTS
+
+
+def _classify(exc: Exception) -> XboxError:
+    """Map an exception to a typed XboxError (auth-chain HTTP errors are AuthError)."""
+    if _is_auth_http_error(exc):
+        return AuthError(scrub_credentials(str(exc)))
+    return _classify_error(str(exc))
+
+
+def _retry_on_auth[R](fn: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R]]:
+    """Retry a client call once, on a freshly loaded tokens.json, after an AuthError.
+
+    The live client is cached for the process. If its in-memory refresh fails
+    (for example because the keep-alive rotated the refresh token on disk and
+    Microsoft retired the one in memory), the cached client would fail every
+    call until a restart. Instead, drop it, close its HTTP session, rebuild from
+    the token on disk and try once more. A failure from a client that was just
+    built from disk is final: retrying it would only repeat the same refresh.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(self: XboxClient, *args: Any, **kwargs: Any) -> R:
+        cached = self._xbl
+        try:
+            return await fn(self, *args, **kwargs)
+        except AuthError:
+            if cached is None:
+                raise
+            logger.warning(
+                "Xbox Live auth failed on the cached session; reloading tokens.json and retrying once"
+            )
+            await self._drop_client(cached)
+            return await fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 # ---------------------------------------------------------------------------
 # Token persistence (see token_store.py for why this is careful)
 # ---------------------------------------------------------------------------
@@ -107,20 +166,20 @@ class XboxClient:
         self._auth_mgr: AuthenticationManager | None = None
         self._xbl: XboxLiveClient | None = None
         self._session: SignedSession | None = None
+        # One sign-in at a time: two concurrent first calls must not each build
+        # a manager (and each spend the refresh token).
+        self._auth_lock = asyncio.Lock()
 
     async def _ensure_auth(self) -> XboxLiveClient:
         """Ensure we have valid auth and return the XboxLiveClient."""
         if self._xbl is not None:
             return self._xbl
+        async with self._auth_lock:
+            if self._xbl is not None:
+                return self._xbl
+            return await self._build_client()
 
-        client_id = get_client_id()
-        client_secret = get_client_secret()
-
-        self._session = SignedSession()
-        self._auth_mgr = PersistingAuthManager(
-            self._session, client_id, client_secret, REDIRECT_URI
-        )
-
+    async def _build_client(self) -> XboxLiveClient:
         tokens = _load_tokens()
         if tokens is None:
             raise AuthError(
@@ -128,25 +187,44 @@ class XboxClient:
                 "Run 'xboxlive-blade-mcp auth' to authenticate via browser."
             )
 
-        self._auth_mgr.oauth = tokens
+        session = SignedSession()
+        auth_mgr = PersistingAuthManager(session, get_client_id(), get_client_secret(), REDIRECT_URI)
+        auth_mgr.oauth = tokens
 
         try:
-            await self._auth_mgr.refresh_tokens()
-            _save_tokens(self._auth_mgr.oauth)
+            await auth_mgr.refresh_tokens()
+            _save_tokens(auth_mgr.oauth)
         except Exception as e:
+            await _close_quietly(session)
             raise AuthError(
                 scrub_credentials(f"Token refresh failed: {e}. "
                                   "Run 'xboxlive-blade-mcp auth' to re-authenticate.")
             ) from e
 
-        self._xbl = XboxLiveClient(self._auth_mgr)
+        self._session = session
+        self._auth_mgr = auth_mgr
+        self._xbl = XboxLiveClient(auth_mgr)
         return self._xbl
 
-    def reset_auth(self) -> None:
+    async def _drop_client(self, xbl: XboxLiveClient | None = None) -> None:
+        """Forget the cached client and close its HTTP session.
+
+        With ``xbl``, only drop it if it is still the cached one, so a client
+        another call has already rebuilt isn't thrown away.
+        """
+        async with self._auth_lock:
+            if xbl is not None and self._xbl is not xbl:
+                return
+            session = self._session
+            self._xbl = None
+            self._auth_mgr = None
+            self._session = None
+        if session is not None:
+            await _close_quietly(session)
+
+    async def reset_auth(self) -> None:
         """Forget the in-memory session so the next call reloads tokens.json."""
-        self._xbl = None
-        self._auth_mgr = None
-        self._session = None
+        await self._drop_client()
 
     @property
     def auth_manager(self) -> AuthenticationManager | None:
@@ -156,6 +234,7 @@ class XboxClient:
     # Info
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def info(self) -> dict[str, Any]:
         """Health check: auth status, gamertag, token expiry."""
         try:
@@ -179,12 +258,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Profile
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_profile(
         self,
         gamertag: str | None = None,
@@ -220,12 +300,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Achievements
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_achievements(
         self,
         xuid: str | None = None,
@@ -275,8 +356,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def get_achievement_summary(
         self, xuid: str | None = None
     ) -> dict[str, Any]:
@@ -312,12 +394,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Games (TitleHub)
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_games(
         self,
         xuid: str | None = None,
@@ -347,7 +430,7 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     async def get_games_recent(
         self, xuid: str | None = None, limit: int = 10
@@ -359,6 +442,7 @@ class XboxClient:
     # Social (People)
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_friends(self, limit: int = 25) -> list[dict[str, Any]]:
         """Get friends list with online status."""
         xbl = await self._ensure_auth()
@@ -381,8 +465,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def get_presence(
         self, xuid: str | None = None
     ) -> dict[str, Any]:
@@ -411,8 +496,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def search_users(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
         """Search for users by gamertag."""
         xbl = await self._ensure_auth()
@@ -443,12 +529,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Messages
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_inbox(self, limit: int = 25) -> list[dict[str, Any]]:
         """Get message inbox."""
         xbl = await self._ensure_auth()
@@ -470,8 +557,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def send_message(self, xuids: list[str], message_text: str) -> dict[str, Any]:
         """Send a message to one or more users."""
         xbl = await self._ensure_auth()
@@ -483,12 +571,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Media (clips / screenshots)
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_clips(
         self, xuid: str | None = None, title_id: str | None = None, limit: int = 10
     ) -> list[dict[str, Any]]:
@@ -526,8 +615,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def get_screenshots(
         self, xuid: str | None = None, title_id: str | None = None, limit: int = 10
     ) -> list[dict[str, Any]]:
@@ -564,12 +654,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Consoles (SmartGlass)
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_consoles(self) -> list[dict[str, Any]]:
         """Get registered consoles."""
         xbl = await self._ensure_auth()
@@ -590,8 +681,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def console_command(
         self, console_id: str, command: str
     ) -> dict[str, Any]:
@@ -624,12 +716,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Store / Catalog
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def search_games_catalog(
         self, query: str, limit: int = 10
     ) -> list[dict[str, Any]]:
@@ -653,8 +746,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def get_game_details(self, product_id: str) -> dict[str, Any]:
         """Get detailed game info from the catalog."""
         xbl = await self._ensure_auth()
@@ -687,12 +781,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Friend management (gated)
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def add_friend(self, xuid: str) -> dict[str, Any]:
         """Add a friend by XUID."""
         xbl = await self._ensure_auth()
@@ -705,8 +800,9 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
+    @_retry_on_auth
     async def remove_friend(self, xuid: str) -> dict[str, Any]:
         """Remove a friend by XUID."""
         xbl = await self._ensure_auth()
@@ -719,12 +815,13 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Lists (purchased games)
     # -----------------------------------------------------------------------
 
+    @_retry_on_auth
     async def get_games_purchased(self, limit: int = 25) -> list[dict[str, Any]]:
         """Get purchased/owned games list."""
         xbl = await self._ensure_auth()
@@ -745,7 +842,7 @@ class XboxClient:
         except XboxError:
             raise
         except Exception as e:
-            raise _classify_error(str(e)) from e
+            raise _classify(e) from e
 
     # -----------------------------------------------------------------------
     # Cleanup

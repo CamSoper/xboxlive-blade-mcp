@@ -58,7 +58,7 @@ This opens a browser for Microsoft account login. Tokens are cached at `~/.xboxl
 
 On a headless server, use the device-code sign-in instead: `xboxlive-blade-mcp auth --device` (or call the `xbox_auth_start` tool) prints a code to type at https://www.microsoft.com/link. This needs **Allow public client flows = Yes** on the Azure app registration.
 
-Every token Microsoft returns is written to disk immediately (atomic write), and a background keep-alive refreshes the stored token every 12 hours (`XBOX_KEEPALIVE_SECONDS`; `XBOX_KEEPALIVE=false` turns it off), so the refresh token never ages out while the server is idle or long-running.
+Every token Microsoft returns is written to disk immediately (atomic write), and a background keep-alive refreshes the stored token every 12 hours (`XBOX_KEEPALIVE_SECONDS`, never less than 300; `XBOX_KEEPALIVE=false` or `XBOX_KEEPALIVE_SECONDS=0` turns it off), so the refresh token never ages out while the server is idle or long-running. If a call fails auth on the cached session, the server drops it, reloads `tokens.json` and retries once, so a token the keep-alive renewed on disk is picked up without a restart.
 
 ### 4. Run
 

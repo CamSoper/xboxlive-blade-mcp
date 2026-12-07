@@ -14,8 +14,9 @@ The fixes here:
 * ``PersistingAuthManager`` saves every token Microsoft hands back, the moment
   it arrives, so disk never lags memory.
 * ``start_keepalive`` refreshes the on-disk token on a timer (default every
-  12 h), so an idle server still uses its refresh token well inside the
-  90-day window.
+  12 h, ``XBOX_KEEPALIVE_SECONDS``; 0 or less turns it off, and it is never
+  shorter than 5 minutes), so an idle server still uses its refresh token well
+  inside the 90-day window.
 * ``DeviceFlow`` is a device-code sign-in: the server asks Microsoft for a
   short code, the person opens https://www.microsoft.com/link and types it,
   and the server stores the tokens itself. No localhost redirect, no copying
@@ -26,10 +27,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -162,33 +165,84 @@ def refresh_on_disk() -> OAuth2TokenResponse:
     return new
 
 
-def start_keepalive(interval_s: float | None = None) -> threading.Thread:
-    """Refresh the stored token on a timer so it never ages out while idle."""
-    if interval_s is None:
-        interval_s = float(os.environ.get("XBOX_KEEPALIVE_SECONDS", str(12 * 3600)))
+DEFAULT_KEEPALIVE_SECONDS = 12 * 3600
+# Floor for XBOX_KEEPALIVE_SECONDS. Anything shorter would just hammer
+# login.live.com; the refresh token lives ~90 days, so minutes are plenty.
+MIN_KEEPALIVE_SECONDS = 300.0
+# After a network blip, retry sooner than a full interval (but never sooner
+# than the floor).
+RETRY_KEEPALIVE_SECONDS = 15 * 60.0
 
-    def _loop() -> None:
-        # First pass shortly after startup, then every interval.
-        delay = 60.0
-        while True:
-            time.sleep(delay)
-            delay = interval_s
-            if load_tokens() is None:
-                continue
-            try:
-                refresh_on_disk()
-                logger.info("xbox keepalive: refresh token renewed")
-            except RefreshError as e:
-                logger.error(
-                    "xbox keepalive: refresh failed (%s); sign in again with "
-                    "the xbox_auth_start tool or `xboxlive-blade-mcp auth --device`",
-                    e,
-                )
-            except Exception as e:  # noqa: BLE001 -- network blips, retry next round
-                logger.warning("xbox keepalive: %s", scrub_credentials(str(e)))
-                delay = min(interval_s, 15 * 60)
 
-    t = threading.Thread(target=_loop, name="xbox-token-keepalive", daemon=True)
+def keepalive_interval(raw: str | None = None) -> float | None:
+    """Seconds between keep-alive refreshes, or None when keep-alive is off.
+
+    Reads ``XBOX_KEEPALIVE_SECONDS`` unless ``raw`` is given. Zero or a negative
+    value turns keep-alive off; a positive value below the floor is raised to
+    it; anything unparsable falls back to the 12-hour default.
+    """
+    if raw is None:
+        raw = os.environ.get("XBOX_KEEPALIVE_SECONDS")
+    if raw is None or not raw.strip():
+        return float(DEFAULT_KEEPALIVE_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning(
+            "XBOX_KEEPALIVE_SECONDS=%r is not a number; using %ss", raw, DEFAULT_KEEPALIVE_SECONDS
+        )
+        return float(DEFAULT_KEEPALIVE_SECONDS)
+    if value <= 0:
+        return None
+    if value < MIN_KEEPALIVE_SECONDS:
+        logger.warning(
+            "XBOX_KEEPALIVE_SECONDS=%s is below the %ss minimum; using %ss",
+            raw, MIN_KEEPALIVE_SECONDS, MIN_KEEPALIVE_SECONDS,
+        )
+        return MIN_KEEPALIVE_SECONDS
+    return value
+
+
+def keepalive_once(interval_s: float) -> float:
+    """One keep-alive pass. Returns how long to wait before the next one."""
+    if load_tokens() is None:
+        return interval_s
+    try:
+        refresh_on_disk()
+        logger.info("xbox keepalive: refresh token renewed")
+    except RefreshError as e:
+        logger.error(
+            "xbox keepalive: refresh failed (%s); sign in again with "
+            "the xbox_auth_start tool or `xboxlive-blade-mcp auth --device`",
+            e,
+        )
+    except Exception as e:  # noqa: BLE001 -- network blips, retry next round
+        logger.warning("xbox keepalive: %s", scrub_credentials(str(e)))
+        return min(interval_s, max(RETRY_KEEPALIVE_SECONDS, MIN_KEEPALIVE_SECONDS))
+    return interval_s
+
+
+def _keepalive_loop(interval_s: float, sleep: Callable[[float], None] = time.sleep) -> None:
+    # First pass shortly after startup, then every interval.
+    delay = 60.0
+    while True:
+        sleep(delay)
+        delay = keepalive_once(interval_s)
+
+
+def start_keepalive(interval_s: float | None = None) -> threading.Thread | None:
+    """Refresh the stored token on a timer so it never ages out while idle.
+
+    Returns None (and starts nothing) when keep-alive is turned off with
+    ``XBOX_KEEPALIVE_SECONDS`` <= 0.
+    """
+    interval = keepalive_interval() if interval_s is None else keepalive_interval(str(interval_s))
+    if interval is None:
+        logger.info("xbox keepalive: off (XBOX_KEEPALIVE_SECONDS <= 0)")
+        return None
+    t = threading.Thread(target=_keepalive_loop, args=(interval,), name="xbox-token-keepalive", daemon=True)
     t.start()
     return t
 
